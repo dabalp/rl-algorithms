@@ -1,13 +1,11 @@
-import csv
+from __future__ import annotations
+
 import datetime
 from collections import defaultdict
 
-import numpy as np
 import torch
-import torchvision
-import wandb
-from termcolor import colored
-from torch.utils.tensorboard import SummaryWriter
+from torchrl.record.loggers import CSVLogger, TensorboardLogger, WandbLogger
+
 
 COMMON_TRAIN_FORMAT = [
     ("frame", "F", "int"),
@@ -15,6 +13,8 @@ COMMON_TRAIN_FORMAT = [
     ("episode", "E", "int"),
     ("episode_length", "L", "int"),
     ("episode_reward", "R", "float"),
+    ("rollout_reward", "RR", "float"),
+    ("rollout_done_episodes", "DE", "int"),
     ("fps", "FPS", "float"),
     ("total_time", "T", "time"),
 ]
@@ -29,145 +29,90 @@ COMMON_EVAL_FORMAT = [
 ]
 
 
-class AverageMeter(object):
+class AverageMeter:
     def __init__(self):
-        self._sum = 0
+        self._sum = 0.0
         self._count = 0
 
     def update(self, value, n=1):
-        self._sum += value
+        self._sum += float(value)
         self._count += n
 
     def value(self):
         return self._sum / max(1, self._count)
 
 
-class MetersGroup(object):
-    def __init__(self, csv_file_name, formating, use_wandb):
-        self._csv_file_name = csv_file_name
-        self._formating = formating
-        self._meters = defaultdict(AverageMeter)
-        self._csv_file = None
-        self._csv_writer = None
-        self.use_wandb = use_wandb
-
-    def log(self, key, value, n=1):
-        self._meters[key].update(value, n)
-
-    def _prime_meters(self):
-        data = dict()
-        for key, meter in self._meters.items():
-            if key.startswith("train"):
-                key = key[len("train") + 1 :]
-            else:
-                key = key[len("eval") + 1 :]
-            key = key.replace("/", "_")
-            data[key] = meter.value()
-        return data
-
-    def _remove_old_entries(self, data):
-        rows = []
-        with self._csv_file_name.open("r") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                if float(row["episode"]) >= data["episode"]:
-                    break
-                rows.append(row)
-        with self._csv_file_name.open("w") as f:
-            writer = csv.DictWriter(f, fieldnames=sorted(data.keys()), restval=0.0)
-            writer.writeheader()
-            for row in rows:
-                writer.writerow(row)
-
-    def _dump_to_csv(self, data):
-        if self._csv_writer is None:
-            should_write_header = True
-            if self._csv_file_name.exists():
-                self._remove_old_entries(data)
-                should_write_header = False
-
-            self._csv_file = self._csv_file_name.open("a")
-            self._csv_writer = csv.DictWriter(
-                self._csv_file, fieldnames=sorted(data.keys()), restval=0.0
-            )
-            if should_write_header:
-                self._csv_writer.writeheader()
-
-        self._csv_writer.writerow(data)
-        self._csv_file.flush()
-
-    def _format(self, key, value, ty):
-        if ty == "int":
-            value = int(value)
-            return f"{key}: {value}"
-        elif ty == "float":
-            return f"{key}: {value:.04f}"
-        elif ty == "time":
-            value = str(datetime.timedelta(seconds=int(value)))
-            return f"{key}: {value}"
-        else:
-            raise f"invalid format type: {ty}"
-
-    def _dump_to_console(self, data, prefix):
-        prefix = colored(prefix, "yellow" if prefix == "train" else "green")
-        pieces = [f"| {prefix: <14}"]
-        for key, disp_key, ty in self._formating:
-            value = data.get(key, 0)
-            pieces.append(self._format(disp_key, value, ty))
-        print(" | ".join(pieces))
-
-    def _dump_to_wandb(self, data):
-        wandb.log(data)
-
-    def dump(self, step, prefix):
-        if len(self._meters) == 0:
-            return
-        data = self._prime_meters()
-        data["frame"] = step
-        if self.use_wandb:
-            wandb_data = {prefix + "/" + key: val for key, val in data.items()}
-            self._dump_to_wandb(data=wandb_data)
-        self._dump_to_csv(data)
-        self._dump_to_console(data, prefix)
-        self._meters.clear()
-
-
-class Logger(object):
+class Logger:
     def __init__(self, log_dir, use_tb, use_wandb):
-        self._log_dir = log_dir
-        self._train_mg = MetersGroup(
-            log_dir / "train.csv", formating=COMMON_TRAIN_FORMAT, use_wandb=use_wandb
-        )
-        self._eval_mg = MetersGroup(
-            log_dir / "eval.csv", formating=COMMON_EVAL_FORMAT, use_wandb=use_wandb
-        )
-        if use_tb:
-            self._sw = SummaryWriter(str(log_dir / "tb"))
+        if use_wandb:
+            self.backend = WandbLogger(
+                exp_name="train",
+                save_dir=str(log_dir),
+                project="rl-algo",
+            )
+        elif use_tb:
+            self.backend = TensorboardLogger(exp_name="train", log_dir=str(log_dir))
         else:
-            self._sw = None
-        self.use_wandb = use_wandb
-
-    def _try_sw_log(self, key, value, step):
-        if self._sw is not None:
-            self._sw.add_scalar(key, value, step)
+            # Use tensor format to avoid optional PyAV dependency for mp4 encoding.
+            self.backend = CSVLogger(
+                exp_name="train", log_dir=str(log_dir), video_format="pt"
+            )
+        self._train_meters = defaultdict(AverageMeter)
+        self._eval_meters = defaultdict(AverageMeter)
 
     def log(self, key, value, step):
         assert key.startswith("train") or key.startswith("eval")
-        if type(value) == torch.Tensor:
+        if isinstance(value, torch.Tensor):
             value = value.item()
-        self._try_sw_log(key, value, step)
-        mg = self._train_mg if key.startswith("train") else self._eval_mg
-        mg.log(key, value)
+        meters = self._train_meters if key.startswith("train") else self._eval_meters
+        meters[key].update(value)
+        self.backend.log_scalar(key, float(value), step)
 
     def log_metrics(self, metrics, step, ty):
         for key, value in metrics.items():
             self.log(f"{ty}/{key}", value, step)
 
+    def _prime(self, meters):
+        data = {}
+        for key, meter in meters.items():
+            if "/" in key:
+                name = key.split("/", 1)[1].replace("/", "_")
+            elif key.startswith("train_"):
+                name = key[len("train_") :]
+            elif key.startswith("eval_"):
+                name = key[len("eval_") :]
+            else:
+                name = key
+            data[name] = meter.value()
+        return data
+
+    def _format(self, key, value, ty):
+        if ty == "int":
+            return f"{key}: {int(value)}"
+        if ty == "float":
+            return f"{key}: {value:.04f}"
+        if ty == "time":
+            return f"{key}: {str(datetime.timedelta(seconds=int(value)))}"
+        raise ValueError(f"invalid format type: {ty}")
+
+    def _dump_console(self, data, ty):
+        fmt = COMMON_TRAIN_FORMAT if ty == "train" else COMMON_EVAL_FORMAT
+        parts = [f"| {ty:<14}"]
+        for key, disp, t in fmt:
+            parts.append(self._format(disp, data.get(key, 0), t))
+        print(" | ".join(parts))
+
     def dump(self, step, ty=None):
-        if ty is None or ty == "eval":
-            self._eval_mg.dump(step, "eval")
-        if ty is None or ty == "train":
-            self._train_mg.dump(step, "train")
+        if ty in (None, "eval"):
+            data = self._prime(self._eval_meters)
+            data["frame"] = step
+            self._dump_console(data, "eval")
+            self._eval_meters.clear()
+        if ty in (None, "train"):
+            data = self._prime(self._train_meters)
+            data["frame"] = step
+            self._dump_console(data, "train")
+            self._train_meters.clear()
 
     def log_and_dump_ctx(self, step, ty):
         return LogAndDumpCtx(self, step, ty)

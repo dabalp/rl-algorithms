@@ -12,10 +12,6 @@ class Encoder(nn.Module):
         super().__init__()
 
         assert len(obs_shape) == 3
-        # self.repr_dim = 32 * 35 * 35 # dm_control
-        # self.repr_dim = 32 * 25 * 25 # minigrid partial obs
-        self.repr_dim = 32 * 17 * 17  # minigrid full
-        # self.repr_dim = 32 * 38 * 38  # atari
 
         self.convnet = nn.Sequential(
             nn.Conv2d(obs_shape[0], 32, 2, stride=2),
@@ -28,6 +24,9 @@ class Encoder(nn.Module):
             nn.Conv2d(32, 32, 2, stride=1),
             nn.ReLU(),
         )
+        with torch.no_grad():
+            dummy = torch.zeros(1, *obs_shape)
+            self.repr_dim = self.convnet(dummy).reshape(1, -1).shape[1]
 
         self.apply(utils.weight_init)
 
@@ -47,12 +46,7 @@ class QNetEncoder(nn.Module):
         super().__init__()
 
         assert len(obs_shape) == 3
-        # self.repr_dim = 32 * 35 * 35 # dm_control
-        # self.repr_dim = 32 * 25 * 25 # minigrid partial obs
-        self.repr_dim = 32 * 17 * 17  # minigrid full
-        # self.repr_dim = 32 * 39 * 39  # atari
-
-        self.convnet = nn.Sequential(
+        self.features = nn.Sequential(
             nn.Conv2d(obs_shape[0], 32, 2, stride=2),
             nn.ReLU(),
             nn.Conv2d(32, 32, 2, stride=1),
@@ -61,6 +55,13 @@ class QNetEncoder(nn.Module):
             nn.ReLU(),
             nn.Conv2d(32, 32, 2, stride=1),
             nn.ReLU(),
+        )
+        with torch.no_grad():
+            dummy = torch.zeros(1, *obs_shape)
+            self.repr_dim = self.features(dummy).reshape(1, -1).shape[1]
+
+        self.convnet = nn.Sequential(
+            self.features,
             nn.Flatten(),
             nn.Linear(self.repr_dim, hidden_dim),
             nn.ReLU(),
@@ -159,9 +160,9 @@ class DQNAgent:
         # self.encoder.train(training)
         self.q_net.train(training)
 
-    def act(self, obs, step):
+    def act(self, obs, step, deterministic=False):
         obs = torch.as_tensor(obs, device=self.device).unsqueeze(0)
-        if np.random.rand() > self.epsilon:
+        if deterministic or (np.random.rand() > self.epsilon):
             with torch.no_grad():  # probably don't need this as it is done before act
                 # q_values = self.q_net(self.encoder(obs))
                 q_values = self.q_net(obs)
@@ -214,15 +215,18 @@ class DQNAgent:
 
         return metrics
 
-    def update(self, replay_iter, step):
+    def update(self, replay_buffer, step):
         metrics = dict()
 
         if step % self.update_every_steps != 0:
             return metrics
 
-        batch = next(replay_iter)
-        obs, actions, rewards, discount, next_obs = utils.to_torch(batch, self.device)
-        actions = actions[:, 0]  # need to fix this in the replay buffer or wrapper
+        batch = replay_buffer.sample()
+        obs = batch["obs"].to(self.device).float()
+        next_obs = batch["next_obs"].to(self.device).float()
+        actions = batch["action"].to(self.device).long().squeeze(-1)
+        rewards = batch["reward"].to(self.device).float()
+        discount = batch["discount"].to(self.device).float()
 
         # Update Q network
         metrics.update(self.learn(obs, actions, rewards, discount, next_obs, step))

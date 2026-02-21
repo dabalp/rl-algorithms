@@ -1,23 +1,60 @@
 # rl-algorithms
 
-This repository contains the implementation of various reinforcement learning algorithms in PyTorch. These algorithms can be used to train agents to solve a wide range of tasks, from playing games to real-world applications such as robotics.
-
-<p align="center">
-<img width="12%" src="https://imgur.com/7qBGyHj.gif">
-<img width="30%" src="https://imgur.com/I1gXR3U.png">
-</p>
-
-This repository depends on the following frameworks:
-
-- **[WeightAndBiases](https://www.wandb.com/)**: a tool for tracking and visualizing machine learning experiments.
-- **[Hydra](https://hydra.cc/)**: a framework for managing complex applications, with support for configuration, logging, and more.
-- **[dm_env](https://github.com/deepmind/dm_env)**: a package for defining and using reinforcement learning environments in DeepMind's ecosystem.
+Minimal RL training codebase in PyTorch for both off-policy and on-policy methods.
 
 ## Algorithms
 
-The following algorithms are included in this repository:
+- `DQN` (`agent=dqn`, `trainer_name=off_policy`)
+- `PPO` (`agent=ppo`, `trainer_name=on_policy`)
 
-- **Deep Q-learning**: a variant of Q-learning that uses a deep neural network to represent the action-value function, allowing for better generalization and the ability to handle high-dimensional state spaces. Q-learning is a model-free algorithm for learning a policy that maps states to actions, using the Bellman equation to update the action-value function.
+## Environments
 
+- MiniGrid (e.g. `MiniGrid-Empty-5x5-v0`)
+- Atari ALE through Gymnasium (e.g. `atari-ALE/Pong-v5`)
 
+## Setup (uv)
+
+```bash
+uv sync
+```
+
+Run commands below with `uv run ...` so they use the project virtual environment.
+
+## Training
+
+Unified entrypoint:
+
+```bash
+uv run python train.py <overrides...>
+```
+
+### DQN (off-policy)
+
+```bash
+uv run python train.py agent=dqn trainer_name=off_policy task=MiniGrid-Empty-5x5-v0 device=cuda
+```
+
+Atari Pong:
+
+```bash
+uv run python train.py agent=dqn trainer_name=off_policy task=atari-ALE/Pong-v5 device=cuda
+```
+
+### PPO (on-policy, vectorized envs)
+
+```bash
+uv run python train.py agent=ppo trainer_name=on_policy task=MiniGrid-Empty-5x5-v0 device=cuda num_envs=8 rollout_steps=128
+```
+
+Atari Pong:
+
+```bash
+uv run python train.py agent=ppo trainer_name=on_policy task=atari-ALE/Pong-v5 device=cuda num_envs=8 rollout_steps=128
+```
+
+## Config and Structure
+
+- Main config: `config.yaml`
+- Trainer selection: `trainer_name=off_policy|on_policy` in `config.yaml` or CLI overrides
+- Agent configs: `agent/dqn.yaml`, `agent/ppo.yaml`
 

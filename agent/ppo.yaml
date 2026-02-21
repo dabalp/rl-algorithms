@@ -1,0 +1,20 @@
+# @package agent
+_target_: agent.ppo.PPOAgent
+name: ppo
+obs_type: ??? # to be specified later
+obs_shape: ??? # to be specified later
+action_shape: ??? # to be specified later
+hidden_dim: 512
+device: ${device}
+lr: 2.5e-4
+gamma: 0.99
+gae_lambda: 0.95
+clip_eps: 0.2
+vf_coef: 0.5
+ent_coef: 0.01
+update_epochs: 4
+minibatch_size: 256
+max_grad_norm: 0.5
+use_wandb: ${use_wandb}
+nstep: 1
+batch_size: 32
