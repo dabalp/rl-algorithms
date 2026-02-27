@@ -7,6 +7,7 @@ from pathlib import Path
 
 import hydra
 import torch
+from hydra.core.hydra_config import HydraConfig
 
 import utils
 from logger import Logger
@@ -27,11 +28,19 @@ TRAINER_REGISTRY = {
 class Workspace:
     def __init__(self, cfg):
         self.cfg = cfg
-        self.work_dir = Path.cwd()
+        self.work_dir = Path(HydraConfig.get().runtime.output_dir)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
         self.device = torch.device(cfg.device)
         utils.set_seed_everywhere(cfg.seed)
+        original_cwd = hydra.utils.get_original_cwd()
 
-        self.logger = Logger(self.work_dir, use_tb=cfg.use_tb, use_wandb=cfg.use_wandb)
+        self.logger = Logger(
+            self.work_dir,
+            use_tb=cfg.use_tb,
+            use_wandb=cfg.use_wandb,
+            cfg=cfg,
+            original_cwd=original_cwd,
+        )
         trainer_name = cfg.trainer_name
         if trainer_name not in TRAINER_REGISTRY:
             valid = ", ".join(sorted(TRAINER_REGISTRY))

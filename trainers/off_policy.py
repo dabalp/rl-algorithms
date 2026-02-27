@@ -19,12 +19,42 @@ class OffPolicyTrainer:
         self.work_dir = work_dir
         self.name = name or "off_policy"
 
-        self.train_env = make_env(cfg.task, frame_stack=cfg.frame_stack)
-        self.eval_env = make_env(cfg.task, frame_stack=cfg.frame_stack)
+        pixel_resize = getattr(cfg, "pixel_resize", None)
+        pixel_grayscale = bool(getattr(cfg, "pixel_grayscale", False))
+        frozenlake_kwargs = {
+            "frozenlake_map_size": int(getattr(cfg, "frozenlake_map_size", 4)),
+            "frozenlake_random_map": bool(getattr(cfg, "frozenlake_random_map", False)),
+            "frozenlake_random_p": float(getattr(cfg, "frozenlake_random_p", 0.8)),
+            "frozenlake_is_slippery": bool(
+                getattr(cfg, "frozenlake_is_slippery", False)
+            ),
+            "frozenlake_random_map_each_reset": bool(
+                getattr(cfg, "frozenlake_random_map_each_reset", False)
+            ),
+            "frozenlake_random_map_reset_interval": int(
+                getattr(cfg, "frozenlake_random_map_reset_interval", 1)
+            ),
+        }
+        self.train_env = make_env(
+            cfg.task,
+            frame_stack=cfg.frame_stack,
+            pixel_resize=pixel_resize,
+            pixel_grayscale=pixel_grayscale,
+            **frozenlake_kwargs,
+        )
+        self.eval_env = make_env(
+            cfg.task,
+            frame_stack=cfg.frame_stack,
+            pixel_resize=pixel_resize,
+            pixel_grayscale=pixel_grayscale,
+            **frozenlake_kwargs,
+        )
 
         action_space = self.train_env.action_space
         if not hasattr(action_space, "n"):
-            raise ValueError("OffPolicyTrainer currently supports discrete action spaces only.")
+            raise ValueError(
+                "OffPolicyTrainer currently supports discrete action spaces only."
+            )
 
         self.agent = hydra.utils.instantiate(
             cfg.agent,
@@ -32,8 +62,13 @@ class OffPolicyTrainer:
             obs_shape=self.train_env.observation_space.shape,
             action_shape=(action_space.n,),
         )
+        self.agent_is_recurrent = bool(getattr(self.agent, "is_recurrent", False))
+        sequence_length = int(getattr(self.cfg.agent, "sequence_length", 1))
         self.replay_buffer = make_replay_buffer(
-            capacity=cfg.replay_buffer_size, batch_size=cfg.batch_size
+            capacity=cfg.replay_buffer_size,
+            batch_size=cfg.batch_size,
+            recurrent=self.agent_is_recurrent,
+            sequence_length=sequence_length,
         )
 
         self.video_recorder = VideoRecorder(
@@ -69,6 +104,10 @@ class OffPolicyTrainer:
         except TypeError:
             return self.agent.act(obs, step)
 
+    def _agent_reset_actor_state(self):
+        if hasattr(self.agent, "reset_actor_state"):
+            self.agent.reset_actor_state()
+
     def _add_transition(self, obs, action, reward, discount, next_obs, done):
         td = TensorDict(
             {
@@ -88,11 +127,12 @@ class OffPolicyTrainer:
         eval_until_episode = utils.Until(self.cfg.num_eval_episodes)
         while eval_until_episode(episode):
             obs, _ = self.eval_env.reset()
+            self._agent_reset_actor_state()
             self.video_recorder.init(self.eval_env, enabled=(episode == 0))
             done = False
             while not done:
                 with torch.no_grad(), utils.eval_mode(self.agent):
-                    action = self._agent_act(obs, self.global_step, deterministic=True)
+                    action = self._agent_act(obs, self.global_step, deterministic=False)
                 next_obs, reward, terminated, truncated, _ = self.eval_env.step(action)
                 done = terminated or truncated
                 self.video_recorder.record(self.eval_env)
@@ -109,12 +149,17 @@ class OffPolicyTrainer:
             log("step", self.global_step)
 
     def train(self):
-        train_until_step = utils.Until(self.cfg.num_train_frames, self.cfg.action_repeat)
+        train_until_step = utils.Until(
+            self.cfg.num_train_frames, self.cfg.action_repeat
+        )
         seed_until_step = utils.Until(self.cfg.num_seed_frames, self.cfg.action_repeat)
-        eval_every_step = utils.Every(self.cfg.eval_every_frames, self.cfg.action_repeat)
+        eval_every_step = utils.Every(
+            self.cfg.eval_every_frames, self.cfg.action_repeat
+        )
 
         episode_step, episode_reward = 0, 0.0
         obs, _ = self.train_env.reset()
+        self._agent_reset_actor_state()
         done = False
         self.train_video_recorder.init(obs)
         metrics = None
@@ -126,7 +171,9 @@ class OffPolicyTrainer:
                 if metrics is not None:
                     elapsed_time, total_time = self.timer.reset()
                     episode_frame = episode_step * self.cfg.action_repeat
-                    with self.logger.log_and_dump_ctx(self.global_frame, ty="train") as log:
+                    with self.logger.log_and_dump_ctx(
+                        self.global_frame, ty="train"
+                    ) as log:
                         log("fps", episode_frame / max(1e-6, elapsed_time))
                         log("total_time", total_time)
                         log("episode_reward", episode_reward)
@@ -136,6 +183,7 @@ class OffPolicyTrainer:
                         log("step", self.global_step)
 
                 obs, _ = self.train_env.reset()
+                self._agent_reset_actor_state()
                 done = False
                 self.train_video_recorder.init(obs)
                 if self.global_frame in self.cfg.snapshots:
@@ -144,7 +192,9 @@ class OffPolicyTrainer:
                 episode_reward = 0.0
 
             if eval_every_step(self.global_step):
-                self.logger.log("eval_total_time", self.timer.total_time(), self.global_frame)
+                self.logger.log(
+                    "eval_total_time", self.timer.total_time(), self.global_frame
+                )
                 self.eval()
 
             with torch.no_grad(), utils.eval_mode(self.agent):
@@ -178,7 +228,9 @@ class OffPolicyTrainer:
     def save_snapshot(self):
         snapshot_dir = self.work_dir / Path(self.cfg.snapshot_dir)
         snapshot_dir.mkdir(exist_ok=True, parents=True)
-        snapshot = snapshot_dir / f"snapshot_{self.global_frame}_{self.cfg.experiment}.pt"
+        snapshot = (
+            snapshot_dir / f"snapshot_{self.global_frame}_{self.cfg.experiment}.pt"
+        )
         payload = {
             "agent": self.agent,
             "_global_step": self._global_step,

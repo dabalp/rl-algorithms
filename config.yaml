@@ -4,10 +4,24 @@ defaults:
   - override hydra/launcher: submitit_local
 
 # task settings
-task: MiniGrid-Empty-5x5-v0
+# task: MiniGrid-Empty-5x5-v0
+task: FrozenLake-v1  
 domain: cheetah
 obs_type: pixels # [states | pixels]
-frame_stack: 3
+frame_stack: 1
+# Resize FrozenLake rendered frames before stacking (keeps memory closer to MiniGrid 40x40).
+pixel_resize: 16
+# Convert RGB pixels to grayscale (single channel before frame stacking).
+pixel_grayscale: false
+# FrozenLake options (3x3 or other non-4/8 sizes require `frozenlake_random_map: true`)
+frozenlake_map_size: 4
+frozenlake_random_map: true
+# If true, regenerate a new random map on every episode reset (train and eval).
+frozenlake_random_map_each_reset: true
+# If map-per-reset is enabled, keep the same map for this many episodes before resampling.
+frozenlake_random_map_reset_interval: 10
+frozenlake_random_p: 0.8
+frozenlake_is_slippery: false
 action_repeat: 1
 trainer_name: off_policy # [off_policy | on_policy]
 
@@ -18,7 +32,7 @@ num_envs: 8
 rollout_steps: 128
 
 # eval
-eval_every_frames: 50000
+eval_every_frames: 10000
 num_eval_episodes: 10
 
 # snapshot

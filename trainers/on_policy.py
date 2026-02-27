@@ -21,8 +21,37 @@ class OnPolicyTrainer:
         self.name = name or "on_policy"
 
         self.num_envs = cfg.num_envs
-        self.train_env = self._make_vector_env(cfg.task, cfg.frame_stack, cfg.num_envs)
-        self.eval_env = make_env(cfg.task, frame_stack=cfg.frame_stack)
+        pixel_resize = getattr(cfg, "pixel_resize", None)
+        pixel_grayscale = bool(getattr(cfg, "pixel_grayscale", False))
+        frozenlake_kwargs = {
+            "frozenlake_map_size": int(getattr(cfg, "frozenlake_map_size", 4)),
+            "frozenlake_random_map": bool(getattr(cfg, "frozenlake_random_map", False)),
+            "frozenlake_random_p": float(getattr(cfg, "frozenlake_random_p", 0.8)),
+            "frozenlake_is_slippery": bool(
+                getattr(cfg, "frozenlake_is_slippery", False)
+            ),
+            "frozenlake_random_map_each_reset": bool(
+                getattr(cfg, "frozenlake_random_map_each_reset", False)
+            ),
+            "frozenlake_random_map_reset_interval": int(
+                getattr(cfg, "frozenlake_random_map_reset_interval", 1)
+            ),
+        }
+        self.train_env = self._make_vector_env(
+            cfg.task,
+            cfg.frame_stack,
+            cfg.num_envs,
+            pixel_resize,
+            pixel_grayscale,
+            frozenlake_kwargs,
+        )
+        self.eval_env = make_env(
+            cfg.task,
+            frame_stack=cfg.frame_stack,
+            pixel_resize=pixel_resize,
+            pixel_grayscale=pixel_grayscale,
+            **frozenlake_kwargs,
+        )
 
         action_space = self.train_env.single_action_space
         if not hasattr(action_space, "n"):
@@ -34,6 +63,7 @@ class OnPolicyTrainer:
             obs_shape=self.train_env.single_observation_space.shape,
             action_shape=(action_space.n,),
         )
+        self.agent_is_recurrent = bool(getattr(self.agent, "is_recurrent", False))
         self.rollout_buffer = RolloutBuffer(
             rollout_steps=cfg.rollout_steps,
             num_envs=cfg.num_envs,
@@ -58,10 +88,29 @@ class OnPolicyTrainer:
         self._last_rollout_reward_mean = 0.0
         self._last_rollout_done_count = 0
         self._obs, _ = self.train_env.reset(seed=cfg.seed)
+        self._last_dones = np.zeros(self.num_envs, dtype=bool)
+        self._agent_reset_actor_state()
 
     @staticmethod
-    def _make_vector_env(task: str, frame_stack: int, num_envs: int):
-        env_fns = [lambda: make_env(task, frame_stack=frame_stack) for _ in range(num_envs)]
+    def _make_vector_env(
+        task: str,
+        frame_stack: int,
+        num_envs: int,
+        pixel_resize: int | None = None,
+        pixel_grayscale: bool = False,
+        frozenlake_kwargs: dict | None = None,
+    ):
+        frozenlake_kwargs = dict(frozenlake_kwargs or {})
+        env_fns = [
+            lambda: make_env(
+                task,
+                frame_stack=frame_stack,
+                pixel_resize=pixel_resize,
+                pixel_grayscale=pixel_grayscale,
+                **frozenlake_kwargs,
+            )
+            for _ in range(num_envs)
+        ]
         return gym.vector.SyncVectorEnv(env_fns)
 
     @property
@@ -76,18 +125,52 @@ class OnPolicyTrainer:
     def global_episode(self):
         return self._global_episode
 
+    def _agent_reset_actor_state(self):
+        if hasattr(self.agent, "reset_actor_state"):
+            self.agent.reset_actor_state()
+
+    def _agent_act(self, obs, step, deterministic=False, prev_dones=None):
+        try:
+            return self.agent.act(
+                obs, step, deterministic=deterministic, prev_dones=prev_dones
+            )
+        except TypeError:
+            return self.agent.act(obs, step, deterministic=deterministic)
+
+    def _agent_act_with_info(self, obs, deterministic=False, prev_dones=None):
+        try:
+            return self.agent.act_with_info(
+                obs, deterministic=deterministic, prev_dones=prev_dones
+            )
+        except TypeError:
+            return self.agent.act_with_info(obs, deterministic=deterministic)
+
+    def _agent_value(self, obs, prev_dones=None):
+        try:
+            return self.agent.value(obs, prev_dones=prev_dones)
+        except TypeError:
+            return self.agent.value(obs)
+
     def eval(self):
         step, episode, total_reward = 0, 0, 0.0
         eval_until_episode = utils.Until(self.cfg.num_eval_episodes)
         while eval_until_episode(episode):
             obs, _ = self.eval_env.reset()
+            self._agent_reset_actor_state()
+            prev_done = np.array([False], dtype=bool)
             self.video_recorder.init(self.eval_env, enabled=(episode == 0))
             done = False
             while not done:
                 with torch.no_grad(), utils.eval_mode(self.agent):
-                    action = self.agent.act(obs, self.global_step, deterministic=True)
+                    action = self._agent_act(
+                        obs,
+                        self.global_step,
+                        deterministic=True,
+                        prev_dones=prev_done,
+                    )
                 next_obs, reward, terminated, truncated, _ = self.eval_env.step(action)
                 done = terminated or truncated
+                prev_done[:] = done
                 self.video_recorder.record(self.eval_env)
                 total_reward += float(reward)
                 step += 1
@@ -109,7 +192,11 @@ class OnPolicyTrainer:
 
         for _ in range(self.cfg.rollout_steps):
             with torch.no_grad(), utils.eval_mode(self.agent):
-                actions, log_probs, values = self.agent.act_with_info(obs, deterministic=False)
+                actions, log_probs, values = self._agent_act_with_info(
+                    obs,
+                    deterministic=False,
+                    prev_dones=self._last_dones,
+                )
 
             next_obs, rewards, terminated, truncated, _ = self.train_env.step(actions)
             dones = np.logical_or(terminated, truncated)
@@ -139,10 +226,11 @@ class OnPolicyTrainer:
                 self._episode_lengths[idx] = 0
 
             obs = next_obs
+            self._last_dones = dones
             self._global_frame += self.num_envs * self.cfg.action_repeat
 
         with torch.no_grad(), utils.eval_mode(self.agent):
-            last_values = self.agent.value(obs)
+            last_values = self._agent_value(obs, prev_dones=self._last_dones)
         self.rollout_buffer.compute_returns_and_advantages(
             last_values=last_values,
             gamma=self.cfg.agent.gamma,

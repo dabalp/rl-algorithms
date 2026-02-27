@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import datetime
 from collections import defaultdict
+from pathlib import Path
 
 import torch
+from omegaconf import OmegaConf
 from torchrl.record.loggers import CSVLogger, TensorboardLogger, WandbLogger
 
 
@@ -43,13 +45,17 @@ class AverageMeter:
 
 
 class Logger:
-    def __init__(self, log_dir, use_tb, use_wandb):
+    def __init__(
+        self, log_dir, use_tb, use_wandb, cfg=None, original_cwd: str | None = None
+    ):
+        log_dir = Path(log_dir)
         if use_wandb:
             self.backend = WandbLogger(
-                exp_name="train",
+                exp_name=cfg.experiment,
                 save_dir=str(log_dir),
-                project="rl-algo",
+                project="rl-algo-FrozenLake",
             )
+            self._log_wandb_config(cfg=cfg, run_dir=log_dir, original_cwd=original_cwd)
         elif use_tb:
             self.backend = TensorboardLogger(exp_name="train", log_dir=str(log_dir))
         else:
@@ -59,6 +65,31 @@ class Logger:
             )
         self._train_meters = defaultdict(AverageMeter)
         self._eval_meters = defaultdict(AverageMeter)
+
+    def _log_wandb_config(self, cfg, run_dir: Path, original_cwd: str | None):
+        if cfg is None or not hasattr(self.backend, "experiment"):
+            return
+        run = self.backend.experiment
+        run.config.update(
+            OmegaConf.to_container(cfg, resolve=True), allow_val_change=True
+        )
+
+        files_to_save = [
+            run_dir / ".hydra" / "config.yaml",
+            run_dir / ".hydra" / "hydra.yaml",
+            run_dir / ".hydra" / "overrides.yaml",
+        ]
+        if original_cwd is not None:
+            repo_root = Path(original_cwd)
+            files_to_save.extend(
+                [
+                    repo_root / "config.yaml",
+                    repo_root / f"agent/{cfg.agent.name}.yaml",
+                ]
+            )
+        for path in files_to_save:
+            if path.exists():
+                run.save(str(path), policy="now")
 
     def log(self, key, value, step):
         assert key.startswith("train") or key.startswith("eval")

@@ -77,13 +77,18 @@ class QNetEncoder(nn.Module):
 
 
 class QNet(nn.Module):
-    def __init__(self, state_dim, hidden_dim, action_dim):
+    def __init__(self, input_dim, hidden_dim, action_dim, normalize_pixels=False):
         super(QNet, self).__init__()
-        self.fc1 = nn.Linear(state_dim, hidden_dim)
+        self.normalize_pixels = normalize_pixels
+        self.fc1 = nn.Linear(input_dim, hidden_dim)
         self.fc2 = nn.Linear(hidden_dim, hidden_dim)
         self.fc3 = nn.Linear(hidden_dim, action_dim)
+        self.apply(utils.weight_init)
 
     def forward(self, x):
+        x = x.reshape(x.shape[0], -1)
+        if self.normalize_pixels:
+            x = x / 255.0
         x = F.relu(self.fc1(x))
         x = F.relu(self.fc2(x))
         x = self.fc3(x)
@@ -98,6 +103,7 @@ class DQNAgent:
         obs_shape,
         action_shape,
         hidden_dim,
+        q_net_type,
         lr,
         gamma,
         batch_size,
@@ -113,6 +119,7 @@ class DQNAgent:
         self.obs_shape = obs_shape
         self.action_dim = action_shape[0]
         self.hidden_dim = hidden_dim
+        self.q_net_type = q_net_type
         self.lr = lr
         self.gamma = gamma
         self.batch_size = batch_size
@@ -130,18 +137,32 @@ class DQNAgent:
         #     self.encoder = nn.Identity()
         #     self.obs_dim = obs_shape[0]
 
-        self.q_net = QNetEncoder(self.obs_shape, self.hidden_dim, self.action_dim).to(
-            self.device
-        )
-        self.target_net = QNetEncoder(
-            self.obs_shape, self.hidden_dim, self.action_dim
-        ).to(self.device)
-        # self.q_net = QNet(self.obs_dim, self.hidden_dim, self.action_dim).to(
-        #     self.device
-        # )
-        # self.target_net = QNet(self.obs_dim, self.hidden_dim, self.action_dim).to(
-        #     self.device
-        # )
+        if self.q_net_type == "cnn":
+            self.q_net = QNetEncoder(self.obs_shape, self.hidden_dim, self.action_dim).to(
+                self.device
+            )
+            self.target_net = QNetEncoder(
+                self.obs_shape, self.hidden_dim, self.action_dim
+            ).to(self.device)
+        elif self.q_net_type == "mlp":
+            input_dim = int(np.prod(self.obs_shape))
+            normalize_pixels = self.obs_type == "pixels"
+            self.q_net = QNet(
+                input_dim,
+                self.hidden_dim,
+                self.action_dim,
+                normalize_pixels=normalize_pixels,
+            ).to(self.device)
+            self.target_net = QNet(
+                input_dim,
+                self.hidden_dim,
+                self.action_dim,
+                normalize_pixels=normalize_pixels,
+            ).to(self.device)
+        else:
+            raise ValueError(
+                f"Unknown q_net_type '{self.q_net_type}'. Expected one of: cnn, mlp"
+            )
         self.target_net.load_state_dict(self.q_net.state_dict())
 
         # optimizers
